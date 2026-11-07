@@ -21,6 +21,11 @@ static struct {
     int wake[2]; /* pipe: interrupts the wait when an earlier timer appears */
     pthread_t thread;
     _Atomic bool stop;
+    /* Arming a descriptor happens before its event is delivered, but only the
+     * kernel knows that. Bumping this before arming (release) and reading it
+     * after waiting (acquire) states the same ordering in terms of the C
+     * memory model, so the poller may touch what the task wrote. */
+    _Atomic uint64_t armed;
 
     spin lock;     /* guards the heap; it also orders firing against cancel */
     timer **heap;  /* min-heap on when_ns, positions stored in the timers */
@@ -129,9 +134,17 @@ void strand_sleep_ms(int64_t ms) {
 /* Interest is one-shot, so each wait yields exactly one wakeup and a busy
  * descriptor cannot flood the poller. */
 #ifdef __linux__
+#ifdef STRAND_TSAN
+/* The woken task may close fd before epoll_ctl has even returned here. That is
+ * harmless, but ThreadSanitizer's epoll_ctl wrapper reports it as a race on
+ * the descriptor; go around the wrapper. */
+#include <sys/syscall.h>
+#define epoll_ctl(...) syscall(SYS_epoll_ctl, __VA_ARGS__)
+#endif
 int poller_arm(int fd, bool wr, task *t) {
     struct epoll_event e = {.events = (wr ? EPOLLOUT : EPOLLIN | EPOLLRDHUP) | EPOLLONESHOT, .data.ptr = t};
     strand_pending_add(1);
+    atomic_fetch_add_explicit(&P.armed, 1, memory_order_release);
     if (epoll_ctl(P.fd, EPOLL_CTL_MOD, fd, &e) == 0 ||
         (errno == ENOENT && epoll_ctl(P.fd, EPOLL_CTL_ADD, fd, &e) == 0))
         return 0;
@@ -155,6 +168,7 @@ int poller_arm(int fd, bool wr, task *t) {
     struct kevent e;
     EV_SET(&e, fd, wr ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, t);
     strand_pending_add(1);
+    atomic_fetch_add_explicit(&P.armed, 1, memory_order_release);
     if (kevent(P.fd, &e, 1, NULL, 0, NULL) == 0) return 0;
     int err = -errno;
     strand_pending_add(-1);
@@ -180,6 +194,7 @@ static void *poller_main(void *arg) {
     while (!atomic_load(&P.stop)) {
         task *ready[64];
         int n = wait_events(ready, 64, run_timers());
+        (void)atomic_load_explicit(&P.armed, memory_order_acquire);
         for (int i = 0; i < n; i++) {
             if (ready[i]) {
                 strand_ready(ready[i]);

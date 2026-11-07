@@ -26,11 +26,16 @@ echo "  httpd                       ok"
 
 "$B/chat" 0 > "$T/c" & C=$!
 P=$(await "$T/c")
-(echo ada; sleep 2) | nc 127.0.0.1 "$P" > "$T/ada" & A=$!
+# Some versions of nc exit when their input ends and some do not, so keep the
+# input open and stop them explicitly.
+(echo ada; sleep 5) | nc 127.0.0.1 "$P" > "$T/ada" 2> /dev/null & A=$!
 sleep 0.5
-(echo bob; sleep 0.3; echo "hello there"; sleep 0.5) | nc 127.0.0.1 "$P" > "$T/bob" || true
-wait $A || true
+(echo bob; sleep 0.5; echo "hello there"; sleep 5) | nc 127.0.0.1 "$P" > "$T/bob" 2> /dev/null & N=$!
+sleep 1.5
+kill $N
+sleep 0.5
+kill $A
 grep -q '\* bob joined' "$T/ada"
 grep -q 'bob: hello there' "$T/ada"
-grep -q '\* bob left' "$T/ada" || kill -0 $C
+grep -q '\* bob left' "$T/ada"
 echo "  chat                        ok"
